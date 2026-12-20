@@ -5,6 +5,10 @@ __pycache__/
 # 개인 계좌 데이터 (저장소에 올리지 않음)
 accounts/*.json
 
+# 한국투자증권 API 앱키와 접근 토큰 (절대 올리지 않음)
+kis_config.json
+kis_token.json
+
 # OS / 편집기 파일
 Thumbs.db
 desktop.ini

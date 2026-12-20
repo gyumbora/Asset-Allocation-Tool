@@ -200,6 +200,14 @@
   .toolbar .left{display:flex;gap:8px;flex-wrap:wrap;}
   .toolbar .right{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
   .saved-note{font-size:12px;color:var(--ink-faint);}
+  .header-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+  .source-pick{font-size:13px;color:var(--ink-soft);display:flex;align-items:center;gap:6px;}
+  .source-pick select{
+    border:1px solid var(--line);border-radius:7px;padding:6px 8px;
+    font-size:13px;background:var(--surface);color:var(--ink);font-family:inherit;cursor:pointer;
+  }
+  .source-pick select:focus{outline:none;border-color:var(--accent);}
+  .source-note{font-size:12px;color:var(--ink-faint);}
   #importFile{display:none;}
   .badge{font-size:11px;padding:2px 6px;border-radius:5px;}
   .badge.buy{background:var(--accent-soft);color:var(--accent);}
@@ -219,7 +227,16 @@
 <div class="wrap">
   <div class="header-row">
     <h1>포트폴리오 리밸런싱 도구</h1>
-    <button class="btn" id="helpBtn">❓ 도움말</button>
+    <div class="header-actions">
+      <label class="source-pick" for="priceSource">시세 조회처
+        <select id="priceSource">
+          <option value="kis">한국투자증권 API</option>
+          <option value="daum">다음 금융(카카오)</option>
+        </select>
+      </label>
+      <span class="source-note" id="priceSourceNote"></span>
+      <button class="btn" id="helpBtn">❓ 도움말</button>
+    </div>
   </div>
 
   <div id="connBanner"></div>
@@ -693,17 +710,57 @@
     saveState(); render();
   });
 
+  // 시세 조회처 선택 (이 브라우저에만 저장됨)
+  var PRICE_SOURCE_KEY = "priceSource";
+  var priceSourceSel = document.getElementById("priceSource");
+  var priceSourceNote = document.getElementById("priceSourceNote");
+  var kisAvailable = false;
+
+  function getPriceSource(){
+    return priceSourceSel.value === "kis" && kisAvailable ? "kis" : "daum";
+  }
+
+  function updatePriceSourceNote(){
+    if(!kisAvailable){
+      priceSourceNote.textContent = "한국투자증권 API는 kis_config.json 설정이 필요합니다";
+    } else if(priceSourceSel.value === "kis"){
+      priceSourceNote.textContent = "실패하면 다음 금융으로 대체";
+    } else {
+      priceSourceNote.textContent = "";
+    }
+  }
+
+  priceSourceSel.addEventListener("change", function(){
+    try { localStorage.setItem(PRICE_SOURCE_KEY, priceSourceSel.value); } catch(e){}
+    updatePriceSourceNote();
+  });
+
+  (function initPriceSource(){
+    var saved = null;
+    try { saved = localStorage.getItem(PRICE_SOURCE_KEY); } catch(e){}
+    fetch("/api/price-sources").then(function(res){ return res.json(); })
+      .then(function(info){ kisAvailable = !!(info && info.kis); })
+      .catch(function(){ kisAvailable = false; })
+      .then(function(){
+        var kisOpt = priceSourceSel.querySelector('option[value="kis"]');
+        kisOpt.disabled = !kisAvailable;
+        if(!kisAvailable) priceSourceSel.value = "daum";
+        else priceSourceSel.value = (saved === "daum") ? "daum" : "kis";
+        updatePriceSourceNote();
+      });
+  })();
+
   function fetchOnePrice(code){
     return fetch("/api/refresh-prices", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ codes: [code] })
+      body: JSON.stringify({ codes: [code], source: getPriceSource() })
     }).then(function(res){ return res.json(); })
       .then(function(data){
         if(!data.ok) return { ok: false, error: data.error || "알 수 없는 오류" };
         var r = data.results[code];
         if(!r) return { ok: false, error: "응답이 없습니다." };
-        return r.ok ? { ok: true, name: r.name, price: r.price } : { ok: false, error: r.error };
+        return r.ok ? { ok: true, name: r.name, price: r.price, source: r.source } : { ok: false, error: r.error };
       })
       .catch(function(){ return { ok: false, error: "서버에 연결할 수 없습니다." }; });
   }
@@ -730,6 +787,7 @@
     btn.disabled = true;
 
     var failed = [];
+    var bySource = { kis: 0, daum: 0 };
     for(var i = 0; i < codes.length; i++){
       var code = codes[i];
       btn.textContent = "조회 중... (" + (i + 1) + "/" + codes.length + ")";
@@ -738,6 +796,7 @@
       var matched = acc.etfs.filter(function(e){ return e.code === code; });
 
       if(result.ok){
+        if(result.source in bySource) bySource[result.source]++;
         matched.forEach(function(e){
           e.name = result.name || e.name;
           e.currentPrice = result.price;
@@ -759,6 +818,15 @@
 
     btn.disabled = false;
     btn.textContent = originalText;
+    // 실제로 어디에서 받아왔는지 조회처 옆에 표시
+    var parts = [];
+    if(bySource.kis) parts.push("한국투자증권 " + bySource.kis + "개");
+    if(bySource.daum) parts.push("다음 금융 " + bySource.daum + "개");
+    if(parts.length){
+      var now = new Date();
+      var hhmm = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
+      priceSourceNote.textContent = "마지막 조회(" + hhmm + "): " + parts.join(", ");
+    }
     if(failed.length){
       window.alert("재시도에도 실패한 종목이 있습니다:\n" + failed.join("\n"));
     }

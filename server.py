@@ -22,7 +22,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 PORT = 8765
 BASE_DIR = Path(__file__).resolve().parent
@@ -49,11 +49,172 @@ DAUM_HEADERS = {
 }
 
 
-def fetch_quote(code, max_retries=3, retry_delay=0.4):
+# 한국투자증권 KIS Developers Open API (선택 사항)
+# kis_config.json 이 있으면 KIS로 먼저 조회하고, 실패하면 다음 금융으로 넘어갑니다.
+KIS_CONFIG_FILE = BASE_DIR / "kis_config.json"
+KIS_TOKEN_FILE = BASE_DIR / "kis_token.json"
+KIS_DOMAINS = {
+    "real": "https://openapi.koreainvestment.com:9443",
+    "mock": "https://openapivts.koreainvestment.com:29443",
+}
+KIS_TOKEN_MARGIN = 600  # 만료 10분 전이면 새로 발급
+_kis_token_lock = threading.Lock()
+
+
+class KisTokenError(Exception):
+    pass
+
+
+def load_kis_config():
+    if not KIS_CONFIG_FILE.exists():
+        return None
+    try:
+        cfg = json.loads(KIS_CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception as e:
+        sys.stderr.write("[시세] kis_config.json을 읽을 수 없습니다: %s\n" % e)
+        return None
+    appkey = (cfg.get("appkey") or "").strip()
+    appsecret = (cfg.get("appsecret") or "").strip()
+    if not appkey or not appsecret or appkey.startswith("여기에"):
+        return None
+    env = cfg.get("env") or "real"
+    if env not in KIS_DOMAINS:
+        env = "real"
+    return {"appkey": appkey, "appsecret": appsecret, "env": env, "base": KIS_DOMAINS[env]}
+
+
+def _read_cached_token(cfg):
+    try:
+        data = json.loads(KIS_TOKEN_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    # 다른 앱키/환경으로 받은 토큰은 쓰지 않음
+    if data.get("appkey") != cfg["appkey"] or data.get("env") != cfg["env"]:
+        return None
+    if float(data.get("expires_at") or 0) - time.time() < KIS_TOKEN_MARGIN:
+        return None
+    return data.get("access_token") or None
+
+
+def clear_kis_token():
+    try:
+        KIS_TOKEN_FILE.unlink()
+    except OSError:
+        pass
+
+
+def get_kis_token(cfg):
+    with _kis_token_lock:
+        token = _read_cached_token(cfg)
+        if token:
+            return token
+
+        body = json.dumps({
+            "grant_type": "client_credentials",
+            "appkey": cfg["appkey"],
+            "appsecret": cfg["appsecret"],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            cfg["base"] + "/oauth2/tokenP",
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = json.loads(e.read().decode("utf-8")).get("error_description") or ""
+            except Exception:
+                pass
+            raise KisTokenError("한국투자증권 토큰 발급 실패 (HTTP %d) %s" % (e.code, detail))
+
+        token = data.get("access_token")
+        if not token:
+            raise KisTokenError("한국투자증권 토큰 발급 실패: %s" % (data.get("error_description") or data))
+        expires_in = float(data.get("expires_in") or 86400)
+        KIS_TOKEN_FILE.write_text(
+            json.dumps({
+                "appkey": cfg["appkey"],
+                "env": cfg["env"],
+                "access_token": token,
+                "expires_at": time.time() + expires_in,
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return token
+
+
+def fetch_quote_kis(code, cfg, _retried=False):
+    token = get_kis_token(cfg)
+    query = urlencode({"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
+    req = urllib.request.Request(
+        cfg["base"] + "/uapi/domestic-stock/v1/quotations/inquire-price?" + query,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "authorization": "Bearer " + token,
+            "appkey": cfg["appkey"],
+            "appsecret": cfg["appsecret"],
+            "tr_id": "FHKST01010100",
+            "custtype": "P",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        msg_cd, msg = "", ""
+        try:
+            err = json.loads(e.read().decode("utf-8"))
+            msg_cd, msg = err.get("msg_cd") or "", err.get("msg1") or ""
+        except Exception:
+            pass
+        # 토큰 만료/무효 → 캐시를 지우고 한 번만 다시 시도
+        if not _retried and (e.code == 401 or msg_cd in ("EGW00121", "EGW00123")):
+            clear_kis_token()
+            return fetch_quote_kis(code, cfg, _retried=True)
+        raise ValueError("한국투자증권 응답 오류 (HTTP %d) %s %s" % (e.code, msg_cd, msg))
+
+    if data.get("rt_cd") != "0":
+        msg_cd = data.get("msg_cd") or ""
+        if not _retried and msg_cd in ("EGW00121", "EGW00123"):
+            clear_kis_token()
+            return fetch_quote_kis(code, cfg, _retried=True)
+        raise ValueError("한국투자증권 오류 %s %s" % (msg_cd, data.get("msg1") or ""))
+
+    price = (data.get("output") or {}).get("stck_prpr")
+    if not price or int(price) <= 0:
+        raise ValueError("한국투자증권: 현재가 정보가 없습니다 (종목코드를 확인해 주세요).")
+    # 현재가 응답에는 종목명이 없음 → 화면에서 기존 이름을 유지
+    return {"code": code, "name": None, "price": int(price), "source": "kis"}
+
+
+def fetch_quote(code, source="kis"):
+    """source="kis": 한국투자증권 우선, 실패 시 다음 금융. source="daum": 다음 금융만."""
     code = (code or "").strip()
     if not CODE_PATTERN.match(code):
         raise ValueError("종목코드는 숫자 6자리여야 합니다: %r" % code)
 
+    cfg = load_kis_config() if source != "daum" else None
+    kis_error = None
+    if cfg:
+        try:
+            return fetch_quote_kis(code, cfg)
+        except Exception as e:
+            kis_error = str(e)
+            sys.stderr.write("[시세] %s → 다음 금융으로 재시도\n" % kis_error)
+
+    try:
+        return fetch_quote_daum(code)
+    except Exception as e:
+        if kis_error:
+            raise ValueError("%s / 다음 금융: %s" % (kis_error, e))
+        raise
+
+
+def fetch_quote_daum(code, max_retries=3, retry_delay=0.4):
     url = DAUM_QUOTE_URL % code
     last_error = "알 수 없는 오류"
 
@@ -68,7 +229,7 @@ def fetch_quote(code, max_retries=3, retry_delay=0.4):
                 raise ValueError("현재가 정보가 없습니다 (종목코드를 확인해 주세요).")
             name = (data.get("name") or "").strip() or None
 
-            return {"code": code, "name": name, "price": int(round(float(price)))}
+            return {"code": code, "name": name, "price": int(round(float(price))), "source": "daum"}
         except urllib.error.HTTPError as e:
             last_error = "다음 금융 응답 오류 (HTTP %d)" % e.code
         except urllib.error.URLError as e:
@@ -244,6 +405,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if parsed.path == "/api/price-sources":
+            kis_cfg = load_kis_config()
+            self._send_json({
+                "kis": bool(kis_cfg),
+                "kisEnv": kis_cfg["env"] if kis_cfg else None,
+            })
+            return
         if parsed.path == "/api/state":
             try:
                 self._send_json(read_state())
@@ -269,6 +437,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = self.rfile.read(length).decode("utf-8")
                 payload = json.loads(raw)
                 codes = payload.get("codes") or []
+                source = "daum" if payload.get("source") == "daum" else "kis"
                 results = {}
                 seen = set()
                 for code in codes:
@@ -277,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     seen.add(code)
                     try:
-                        results[code] = dict(ok=True, **fetch_quote(code))
+                        results[code] = dict(ok=True, **fetch_quote(code, source))
                     except Exception as e:
                         results[code] = {"ok": False, "error": str(e)}
                 self._send_json({"ok": True, "results": results})
@@ -298,6 +467,11 @@ def main():
 
     url = "http://127.0.0.1:%d/tool.html" % PORT
     print("포트폴리오 리밸런싱 도구 서버가 실행되었습니다: %s" % url)
+    kis_cfg = load_kis_config()
+    if kis_cfg:
+        print("[시세] 한국투자증권 API 사용 (%s), 실패 시 다음 금융으로 대체" % ("실전" if kis_cfg["env"] == "real" else "모의투자"))
+    else:
+        print("[시세] 다음 금융 사용 (kis_config.json이 없거나 비어 있음)")
     print("이 창을 닫거나 Ctrl+C 를 누르면 서버가 종료됩니다.")
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
